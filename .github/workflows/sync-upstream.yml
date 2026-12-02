@@ -8,11 +8,30 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Sync fork from upstream
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh repo sync "${{ github.repository }}" --source VVVVVVVILK/AutoClawProxyAPI --branch main
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main into fork
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/VVVVVVVILK/AutoClawProxyAPI.git
+          git fetch --no-tags upstream main
+          if git merge --no-edit upstream/main; then
+            git push origin main
+          else
+            echo "::error::Upstream merge conflict; resolve manually in the fork."
+            git merge --abort || true
+            exit 1
+          fi
