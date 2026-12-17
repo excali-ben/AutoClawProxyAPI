@@ -342,8 +342,10 @@ func AnthropicToOpenAIResponse(raw []byte, fallbackModel string) ([]byte, error)
 			Input    any    `json:"input"`
 		} `json:"content"`
 		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens              int `json:"input_tokens"`
+			OutputTokens             int `json:"output_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -395,6 +397,18 @@ func AnthropicToOpenAIResponse(raw []byte, fallbackModel string) ([]byte, error)
 		msg["tool_calls"] = toolCalls
 	}
 
+	promptTokens := doc.Usage.InputTokens + doc.Usage.CacheReadInputTokens + doc.Usage.CacheCreationInputTokens
+	usageObj := map[string]any{
+		"prompt_tokens":     promptTokens,
+		"completion_tokens": doc.Usage.OutputTokens,
+		"total_tokens":      promptTokens + doc.Usage.OutputTokens,
+	}
+	if doc.Usage.CacheReadInputTokens > 0 {
+		usageObj["prompt_tokens_details"] = map[string]any{
+			"cached_tokens": doc.Usage.CacheReadInputTokens,
+		}
+	}
+
 	out := map[string]any{
 		"id":      id,
 		"object":  "chat.completion",
@@ -405,11 +419,7 @@ func AnthropicToOpenAIResponse(raw []byte, fallbackModel string) ([]byte, error)
 			"message":       msg,
 			"finish_reason": mapAnthropicStopToOpenAIFinish(doc.StopReason, len(toolCalls) > 0),
 		}},
-		"usage": map[string]any{
-			"prompt_tokens":     doc.Usage.InputTokens,
-			"completion_tokens": doc.Usage.OutputTokens,
-			"total_tokens":      doc.Usage.InputTokens + doc.Usage.OutputTokens,
-		},
+		"usage": usageObj,
 	}
 	return json.Marshal(out)
 }
@@ -428,6 +438,8 @@ func WrapAnthropicSSEAsOpenAI(src io.ReadCloser, fallbackModel string) io.ReadCl
 			created        = time.Now().Unix()
 			roleSent       = false
 			promptTokens   = 0
+			cacheReadTok   = 0
+			cacheCreateTok = 0
 			outputTokens   = 0
 			hasTools       = false
 			finishSent     = false
@@ -476,8 +488,10 @@ func WrapAnthropicSSEAsOpenAI(src io.ReadCloser, fallbackModel string) io.ReadCl
 								ID    string `json:"id"`
 								Model string `json:"model"`
 								Usage struct {
-									InputTokens  int `json:"input_tokens"`
-									OutputTokens int `json:"output_tokens"`
+									InputTokens              int `json:"input_tokens"`
+									OutputTokens             int `json:"output_tokens"`
+									CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+									CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 								} `json:"usage"`
 							} `json:"message"`
 							ContentBlock struct {
@@ -493,8 +507,10 @@ func WrapAnthropicSSEAsOpenAI(src io.ReadCloser, fallbackModel string) io.ReadCl
 								StopReason  string `json:"stop_reason"`
 							} `json:"delta"`
 							Usage struct {
-								InputTokens  int `json:"input_tokens"`
-								OutputTokens int `json:"output_tokens"`
+								InputTokens              int `json:"input_tokens"`
+								OutputTokens             int `json:"output_tokens"`
+								CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+								CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 							} `json:"usage"`
 						}
 						if json.Unmarshal(payload, &ev) == nil {
@@ -511,6 +527,12 @@ func WrapAnthropicSSEAsOpenAI(src io.ReadCloser, fallbackModel string) io.ReadCl
 								}
 								if ev.Message.Usage.OutputTokens > 0 {
 									outputTokens = ev.Message.Usage.OutputTokens
+								}
+								if ev.Message.Usage.CacheReadInputTokens > 0 {
+									cacheReadTok = ev.Message.Usage.CacheReadInputTokens
+								}
+								if ev.Message.Usage.CacheCreationInputTokens > 0 {
+									cacheCreateTok = ev.Message.Usage.CacheCreationInputTokens
 								}
 							case "content_block_start":
 								switch ev.ContentBlock.Type {
@@ -589,14 +611,26 @@ func WrapAnthropicSSEAsOpenAI(src io.ReadCloser, fallbackModel string) io.ReadCl
 								if ev.Usage.OutputTokens > 0 {
 									outputTokens = ev.Usage.OutputTokens
 								}
+								if ev.Usage.CacheReadInputTokens > 0 {
+									cacheReadTok = ev.Usage.CacheReadInputTokens
+								}
+								if ev.Usage.CacheCreationInputTokens > 0 {
+									cacheCreateTok = ev.Usage.CacheCreationInputTokens
+								}
 								fr := mapAnthropicStopToOpenAIFinish(ev.Delta.StopReason, hasTools)
 								finishSent = true
+								totalPrompt := promptTokens + cacheReadTok + cacheCreateTok
 								var u map[string]any
-								if promptTokens > 0 || outputTokens > 0 {
+								if totalPrompt > 0 || outputTokens > 0 {
 									u = map[string]any{
-										"prompt_tokens":     promptTokens,
+										"prompt_tokens":     totalPrompt,
 										"completion_tokens": outputTokens,
-										"total_tokens":      promptTokens + outputTokens,
+										"total_tokens":      totalPrompt + outputTokens,
+									}
+									if cacheReadTok > 0 {
+										u["prompt_tokens_details"] = map[string]any{
+											"cached_tokens": cacheReadTok,
+										}
 									}
 								}
 								if !writeChunk(map[string]any{}, fr, u) {
